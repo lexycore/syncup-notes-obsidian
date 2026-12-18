@@ -10,6 +10,7 @@ import { parentFolders } from "./folders";
 import { deleteCount, ignored, MAX_TRANSFER_ATTEMPTS, nextOverLimit, overLimitNotice, pathsDiffer, planSync, rememberRename, retainRenames, type BaselineEntry, type LocalFile, type TransferAttempt } from "./plan";
 import { SyncUpSettingTab, DEFAULT_SETTINGS, type SyncUpSettings } from "./settings";
 import { desktopModules, forgetPartialMeta, partialFile, preparePartial, streamDownload, streamUpload, vaultFile, type NodeModules } from "./stream";
+import { NoteRevisions } from "./revisions";
 import { execute, SyncYield, type SyncIO, type SyncProgress } from "./sync";
 import { encodeView, openFolders, parseView, snapshot, syncFolders, VIEW_PATH, type FolderToggle, type ViewState } from "./viewstate";
 import { AuthError, QuotaError, TooLargeError, WebDav, type HttpRequest, type HttpResponse } from "./webdav";
@@ -145,6 +146,8 @@ export default class SyncUpNotesPlugin extends Plugin {
 			delete this.settings.pendingNotes;
 			await this.saveData(this.settings);
 		}
+		const revisions = listing.revisions ? new NoteRevisions(dav, remote, this.settings, () => this.saveData(this.settings)) : undefined;
+		await revisions?.recover(this.settings.baseline);
 		const renames = this.settings.renames ?? [];
 		const baseline = this.settings.baseline;
 		const actions = planSync({
@@ -164,7 +167,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 		}
 		const before = JSON.stringify(this.settings.baseline);
 		const beforeLimit = JSON.stringify(this.settings.overLimit ?? null);
-		const result = await execute(actions, this.vaultIO(dav, local), this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
+		const result = await execute(actions, this.vaultIO(dav, local, revisions), this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
 			this.settings.baseline = baseline;
 			// A verification GET can confirm a PUT even when the response was lost.
 			const pending = this.settings.pendingNotes;
@@ -233,7 +236,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 		return this.app.vault.getFiles().map((file) => ({ path: file.path, size: file.stat.size, mtime: file.stat.mtime }));
 	}
 
-	private vaultIO(dav: WebDav, local: LocalFile[]): SyncIO {
+	private vaultIO(dav: WebDav, local: LocalFile[], revisions?: NoteRevisions): SyncIO {
 		const planned = new Map(local.map(file => [file.path, file]));
 		const assertCurrent = async (path: string) => {
 			const expected = planned.get(path);
@@ -253,6 +256,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 		const root = this.streamRoot();
 		return {
 			assertCurrent,
+			revisions,
 			read: (path) => this.readFile(path),
 			write: async (path, body) => {
 				await assertCurrent(path);
@@ -276,7 +280,10 @@ export default class SyncUpNotesPlugin extends Plugin {
 			},
 			get: (path) => dav.get(path),
 			removeRemote: (path) => dav.remove(path),
-			move: (from, to) => dav.move(from, to),
+			move: async (from, to) => {
+				await dav.move(from, to);
+				await revisions?.moved(from, to);
+			},
 			stat: async (path) => this.statFile(path),
 			streamPut: root ? (path, match) => this.streamPut(dav, root, path, match) : undefined,
 			streamGet: root ? (path, file) => this.streamGet(dav, root, path, file, () => assertCurrent(path)) : undefined,

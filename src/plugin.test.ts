@@ -147,3 +147,101 @@ test("a confirming GET clears the pending upload before restart", async () => {
 	assert.equal(vault.remote(), "AB");
 	assert.equal(vault.puts.length, 1);
 });
+
+// A revision-aware server accepts only a write based on its current tip.
+function versionedMobile() {
+	const vault = mobile();
+	let tip = "018f0000-0000-7000-8000-000000000001";
+	const requests: { method: string; headers: Record<string, string>; body?: Uint8Array }[] = [];
+	function open() {
+		const plugin = vault.open();
+		const http = plugin.http;
+		plugin.http = async req => {
+			requests.push(req);
+			if (req.method === "PROPFIND") {
+				const response = await http(req);
+				response.headers["X-Syncup-Revisions"] = "1";
+				const xml = new TextDecoder().decode(response.body).replace("</response>", `<s:revision>${tip}</s:revision></response>`);
+				response.body = new TextEncoder().encode(xml);
+				return response;
+			}
+			if (req.method === "PUT" || req.method === "POST") {
+				assert.equal(req.headers["X-Syncup-Base"], tip);
+				assert.equal(req.headers["If-Match"], '"' + hash(vault.remote()) + '"');
+				tip = req.headers["X-Syncup-Revision"];
+			}
+			const response = await http(req);
+			response.headers["X-Syncup-Revision"] = tip;
+			return response;
+		};
+		return plugin;
+	}
+	return { ...vault, open, requests, tip: () => tip, publish: (text: string) => {
+		tip = "018f0000-0000-7000-8000-000000000002";
+		vault.publish(text);
+	} };
+}
+
+test("only dispatched revisions survive a restart and a later save descends from the unacknowledged tip", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	await plugin.syncVault();
+	const initial = vault.tip();
+	vault.edit("B");
+	vault.edit("C");
+	const http = plugin.http;
+	plugin.http = async req => {
+		const response = await http(req);
+		if (req.method !== "PROPFIND") throw new Error("offline");
+		return response;
+	};
+	await plugin.syncVault();
+	const middle = vault.tip();
+	assert.match(middle, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+	assert.equal(plugin.settings.pendingRevisions["note.md"][0].id, middle);
+	vault.edit("D");
+	vault.edit("E");
+	vault.edit("F");
+	await vault.open().syncVault();
+	await vault.open().syncVault();
+	const puts = vault.requests.filter(req => req.method === "PUT");
+	assert.deepEqual(puts.map(req => req.headers["X-Syncup-Base"]), [initial, middle]);
+	assert.deepEqual(puts.map(req => new TextDecoder().decode(req.body)), ["C", "F"]);
+	assert.equal(puts[0].headers["X-Syncup-Client"], puts[1].headers["X-Syncup-Client"]);
+	assert.equal(vault.open().settings.baseline["note.md"].revision, vault.tip());
+	assert.equal(vault.remote(), "F");
+});
+
+test("identical divergent branches join without transferring content", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	await plugin.syncVault();
+	const initial = vault.tip();
+	vault.edit("both");
+	vault.publish("both");
+	const other = vault.tip();
+	await plugin.syncVault();
+	await vault.open().syncVault();
+	const operations = vault.requests.filter(req => req.method !== "PROPFIND");
+	assert.equal(operations.length, 1);
+	const [join] = operations;
+	assert.equal(join.method, "POST");
+	assert.equal(join.body, undefined);
+	assert.equal(join.headers["X-Syncup-Base"], other);
+	assert.equal(join.headers["X-Syncup-Merge-Base"], initial);
+	assert.ok(join.headers["X-Syncup-Merge"]);
+	assert.notEqual(join.headers["X-Syncup-Merge"], vault.tip());
+	assert.equal(vault.open().settings.baseline["note.md"].revision, vault.tip());
+});
+
+test("stale revision write yields without touching the local note", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	vault.edit("local");
+	const http = plugin.http;
+	plugin.http = req => req.method === "PUT" ? { status: 412, headers: {}, body: new Uint8Array() } : http(req);
+	assert.equal(await plugin.syncVault(), false);
+	assert.equal(vault.disk(), "local");
+	assert.equal(vault.remote(), "A");
+	assert.deepEqual(plugin.settings.retries, {});
+});

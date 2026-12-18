@@ -2,13 +2,16 @@ import { CHUNK_BYTES } from "./chunks.ts";
 import { MAX_UPLOAD_BYTES, transferKey, type Action, type BaselineEntry } from "./plan.ts";
 import { AuthError, ConflictError, QuotaError, TooLargeError } from "./webdav.ts";
 
+import type { NoteRevisions } from "./revisions.ts";
+
 export interface SyncIO {
+	revisions?: NoteRevisions;
 	assertCurrent?(path: string): Promise<void>;
 	read(path: string): Promise<Uint8Array>;
 	write(path: string, body: Uint8Array): Promise<{ size: number; mtime: number }>;
 	removeLocal(path: string): Promise<void>;
 	put(path: string, body: Uint8Array, match?: string): Promise<{ etag: string }>;
-	get(path: string): Promise<{ body: Uint8Array; etag: string }>;
+	get(path: string): Promise<{ body: Uint8Array; etag: string; revision?: string }>;
 	streamPut?(path: string, match?: string): Promise<{ etag: string }>;
 	streamGet?(path: string, file: { etag: string; size: number }): Promise<{ size: number; mtime: number; etag: string }>;
 	pull?(path: string, file: { etag: string; size: number }): Promise<{ size: number; mtime: number; etag: string }>;
@@ -61,7 +64,7 @@ export async function execute(
 	let done = 0;
 	for (const action of actions) {
 		if (action.type === "unchanged") {
-			next[action.path] = { size: action.size, mtime: action.mtime, etag: action.etag };
+			next[action.path] = { ...(action.revision && { revision: action.revision }), size: action.size, mtime: action.mtime, etag: action.etag };
 			continue;
 		}
 		if (action.type === "forget") {
@@ -108,7 +111,7 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 				const put = io.streamPut && (action.size ?? 0) > MAX_UPLOAD_BYTES
 					? await io.streamPut(action.path, action.match)
 					: await putVerified(io, action.path, await readStable(io, action.path, stat), action.match);
-				baseline[action.path] = { ...stat, etag: put.etag };
+				baseline[action.path] = { ...stat, ...put };
 			} catch (error) {
 				if (!(error instanceof ConflictError) || !action.match) throw error;
 				await keepLocalCopy(action.path, stat, io, baseline, conflicts);
@@ -120,17 +123,16 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 			return;
 		}
 		case "download": {
-			if (io.streamGet) {
-				baseline[action.path] = await io.streamGet(action.path, { etag: action.etag ?? "", size: action.size ?? 0 });
-				return;
-			}
-			if (io.pull && (action.size ?? 0) > CHUNK_BYTES) {
-				baseline[action.path] = await io.pull(action.path, { etag: action.etag ?? "", size: action.size ?? 0 });
+			const transfer = io.streamGet ?? ((action.size ?? 0) > CHUNK_BYTES ? io.pull : undefined);
+			if (transfer) {
+				const saved = await transfer(action.path, { etag: action.etag ?? "", size: action.size ?? 0 });
+				const tip = io.revisions?.tip(action.path);
+				baseline[action.path] = tip?.revision && tip.etag === saved.etag ? { ...saved, revision: tip.revision } : saved;
 				return;
 			}
 			const got = await io.get(action.path);
 			const stat = await io.write(action.path, got.body);
-			baseline[action.path] = { size: stat.size, mtime: stat.mtime, etag: got.etag };
+			baseline[action.path] = { ...stat, etag: got.etag, ...(got.revision && { revision: got.revision }) };
 			return;
 		}
 		case "delete-local":
@@ -145,7 +147,8 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 			await io.move(action.from, action.path);
 			for (const file of action.files) {
 				delete baseline[file.from];
-				if (!file.changed) baseline[file.path] = { size: file.size, mtime: file.mtime, etag: file.etag };
+				const revision = io.revisions?.tip(file.path)?.revision;
+				if (!file.changed) baseline[file.path] = { size: file.size, mtime: file.mtime, etag: file.etag, ...(revision && { revision }) };
 			}
 			return;
 		default:
@@ -162,7 +165,8 @@ async function readStable(io: SyncIO, path: string, before: LocalStat): Promise<
 	return body;
 }
 
-async function putVerified(io: SyncIO, path: string, body: Uint8Array, match?: string): Promise<{ etag: string }> {
+async function putVerified(io: SyncIO, path: string, body: Uint8Array, match?: string): Promise<{ etag: string; revision?: string }> {
+	if (io.revisions?.handles(path, body.length)) return io.revisions.put(path, body);
 	try {
 		return await io.put(path, body, match);
 	} catch (error) {
@@ -182,14 +186,27 @@ async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline
 		if (!sameBytes(localBody, await readStable(io, path, stat))) throw new SyncYield();
 		await io.assertCurrent?.(path);
 	}
-	let server: { body: Uint8Array; etag: string } | null = null;
+	const versioned = io.revisions?.handles(path, localBody.length) ? io.revisions : undefined;
+	if (versioned) {
+		await checkLocal();
+		const merged = await versioned.reconcile(path, localBody, baseline[path]);
+		if (merged) {
+			baseline[path] = { ...stat, ...merged };
+			return;
+		}
+	}
+	let server: { body: Uint8Array; etag: string; revision?: string } | null = null;
 	try {
 		server = await io.get(path);
 	} catch (error) {
 		if (!gone(error)) throw error;
+		if (versioned) throw new SyncYield();
 	}
 	await checkLocal();
-	if (server) {
+	if (versioned && server && (server.revision !== versioned.tip(path)?.revision || sameBytes(localBody, server.body))) {
+		throw new SyncYield();
+	}
+	if (server && !versioned) {
 		const choice = draftChoice(localBody, server.body, baseline[path]?.size ?? 0);
 		if (choice === "same") {
 			baseline[path] = { size: stat.size, mtime: stat.mtime, etag: server.etag };
@@ -208,7 +225,7 @@ async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline
 		}
 		if (choice === "server") {
 			const written = await io.write(path, server.body);
-			baseline[path] = { size: written.size, mtime: written.mtime, etag: server.etag };
+			baseline[path] = { ...written, etag: server.etag, ...(server.revision && { revision: server.revision }) };
 			return;
 		}
 	}
@@ -222,17 +239,18 @@ async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline
 		delete baseline[path];
 	} else {
 		const written = await io.write(path, server.body);
-		baseline[path] = { size: written.size, mtime: written.mtime, etag: server.etag };
+		baseline[path] = { ...written, etag: server.etag, ...(server.revision && { revision: server.revision }) };
 	}
 	// The copy is safe locally. If uploading it fails, the next plan
 	// retries that file without resolving the original conflict again.
 	const put = await putVerified(io, copy, localBody);
-	baseline[copy] = { size: saved.size, mtime: saved.mtime, etag: put.etag };
+	baseline[copy] = { ...saved, ...put };
 }
 
 async function unusedCopy(path: string, io: SyncIO): Promise<string> {
 	for (let n = 1; n < 50; n++) {
 		const candidate = conflictName(path, n);
+		if (io.revisions?.tip(candidate)) continue;
 		try {
 			await io.stat(candidate);
 		} catch {

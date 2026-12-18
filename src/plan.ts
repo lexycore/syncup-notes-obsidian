@@ -10,6 +10,7 @@ export interface LocalFile {
 }
 
 export interface RemoteFile {
+	revision?: string;
 	path: string;
 	size: number;
 	mtime: number;
@@ -17,6 +18,7 @@ export interface RemoteFile {
 }
 
 export interface BaselineEntry {
+	revision?: string;
 	size: number;
 	mtime: number;
 	etag: string;
@@ -56,7 +58,7 @@ export type Action =
 	| { type: "skip-large"; path: string }
 	| { type: "parked"; path: string }
 	| { type: "paused"; path: string }
-	| { type: "unchanged"; path: string; etag: string; size: number; mtime: number }
+	| { type: "unchanged"; revision?: string; path: string; etag: string; size: number; mtime: number }
 	| { type: "forget"; path: string };
 
 const ORDER: Record<Action["type"], number> = {
@@ -135,6 +137,9 @@ function decide(
 	const remoteChanged = remote !== undefined && remote.etag !== prior.etag;
 	if (local && remote) {
 		if (!localChanged && !remoteChanged) return unchanged(path, local, remote);
+		if (localChanged && prior.revision && remote.revision && remote.revision !== prior.revision) {
+			return { type: "conflict", path, etag: remote.etag, size: remote.size };
+		}
 		if (localChanged && !remoteChanged) return uploadOrSkip(path, local, fileLimit, parked, prior.etag);
 		if (!localChanged && remoteChanged) return download(remote);
 		return { type: "conflict", path, etag: remote.etag, size: remote.size };
@@ -145,6 +150,9 @@ function decide(
 
 function firstSight(path: string, local?: LocalFile, remote?: RemoteFile, fileLimit?: number, parked?: Set<string>): Action {
 	if (local && remote) {
+		if (remote.revision && local.size <= MAX_UPLOAD_BYTES && remote.size <= MAX_UPLOAD_BYTES) {
+			return { type: "conflict", path, etag: remote.etag, size: remote.size };
+		}
 		if (local.size === remote.size) return unchanged(path, local, remote);
 		return newer(local, remote) === "local" ? uploadOrSkip(path, local, fileLimit, parked) : download(remote);
 	}
@@ -201,7 +209,7 @@ export function formatBytes(value: number): string {
 }
 
 function unchanged(path: string, local: LocalFile, remote: RemoteFile): Action {
-	return { type: "unchanged", path, etag: remote.etag, size: local.size, mtime: local.mtime };
+	return { type: "unchanged", ...(remote.revision && { revision: remote.revision }), path, etag: remote.etag, size: local.size, mtime: local.mtime };
 }
 
 function newer(local: LocalFile, remote: RemoteFile): "local" | "remote" {

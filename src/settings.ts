@@ -2,7 +2,9 @@ import { App, PluginSettingTab, Setting } from "obsidian";
 import type SyncUpNotesPlugin from "./main";
 import type { BaselineEntry, OverLimit, RecordedRename, TransferAttempt } from "./plan";
 
-export interface SyncUpSettings {
+import type { RevisionState } from "./revisions";
+
+export interface SyncUpSettings extends RevisionState {
 	server: string;
 	username: string;
 	password: string;
