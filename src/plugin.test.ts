@@ -131,3 +131,19 @@ test("same-size save during PUT is retried even with an unchanged filesystem tim
 	await vault.open().syncVault();
 	assert.equal(vault.remote(), "AC");
 });
+
+test("a confirming GET clears the pending upload before restart", async () => {
+	const vault = mobile();
+	const plugin = vault.open();
+	vault.edit("AB");
+	const http = plugin.http;
+	plugin.http = async req => {
+		const response = await http(req);
+		if (req.method === "PUT") throw new Error("response lost");
+		return response;
+	};
+	await plugin.syncVault();
+	await vault.open().syncVault();
+	assert.equal(vault.remote(), "AB");
+	assert.equal(vault.puts.length, 1);
+});

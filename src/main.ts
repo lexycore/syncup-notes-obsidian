@@ -166,6 +166,13 @@ export default class SyncUpNotesPlugin extends Plugin {
 		const beforeLimit = JSON.stringify(this.settings.overLimit ?? null);
 		const result = await execute(actions, this.vaultIO(dav, local), this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
 			this.settings.baseline = baseline;
+			// A verification GET can confirm a PUT even when the response was lost.
+			const pending = this.settings.pendingNotes;
+			if (pending) {
+				for (const path of Object.keys(pending)) {
+					if (baseline[path]?.etag === pending[path].etag) delete pending[path];
+				}
+			}
 			await this.saveData(this.settings);
 		}, () => this.queued);
 		this.settings.baseline = result.baseline;
