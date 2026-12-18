@@ -118,9 +118,10 @@ export class WebDav {
 		return { body: response.body, ...(revision && { revision }), etag: cleanEtag(header(response.headers, "etag")) };
 	}
 
-	async hasAncestor(path: string, tip: string, ancestor: string, sha: string): Promise<boolean> {
+	async hasAncestor(path: string, tip: string, ancestor: string, sha: string, mergesOnly = false): Promise<boolean> {
 		const response = await this.request("HEAD", fileUrl(this.config, path), {
 			"X-Syncup-Ancestor": ancestor,
+			...(mergesOnly && { "X-Syncup-Merges-Only": "1" }),
 			"X-Syncup-Ancestor-Hash": sha,
 			"Cache-Control": "no-cache",
 		});
