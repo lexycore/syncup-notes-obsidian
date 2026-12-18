@@ -5,7 +5,7 @@ interface ExplorerItem {
 	collapsed?: boolean;
 	setCollapsed?(collapsed: boolean): void;
 }
-import { keptBytes, partialMetaPath, partialPath, pullChunks } from "./chunks";
+import { CHUNK_BYTES, keptBytes, partialMetaPath, partialPath, pullChunks } from "./chunks";
 import { parentFolders } from "./folders";
 import { deleteCount, ignored, MAX_TRANSFER_ATTEMPTS, nextOverLimit, overLimitNotice, pathsDiffer, planSync, rememberRename, retainRenames, type BaselineEntry, type LocalFile, type TransferAttempt } from "./plan";
 import { SyncUpSettingTab, DEFAULT_SETTINGS, type SyncUpSettings } from "./settings";
@@ -26,6 +26,8 @@ export default class SyncUpNotesPlugin extends Plugin {
 	private applyingPath?: string;
 	private changed = new Set<string>();
 	private savedDuringSync = new Set<string>();
+	private installed = new Set<string>();
+	private awaitingIndex = new Set<string>();
 	private retryPending = false;
 	private running = false;
 	private queued = false;
@@ -126,6 +128,22 @@ export default class SyncUpNotesPlugin extends Plugin {
 		const remote = listing.files;
 		this.changed.clear();
 		this.savedDuringSync.clear();
+		this.installed.clear();
+		// Do not plan an upload (or a remote deletion) from a stale or absent
+		// TFile after a delayed filesystem notification.
+		for (const path of this.awaitingIndex) {
+			const disk = await this.app.vault.adapter.stat(path);
+			const file = this.app.vault.getAbstractFileByPath(path);
+			if (disk || file) {
+				if (!disk || !(file instanceof TFile) || !matchesStat(file.stat, disk)) {
+					this.setStatus("SyncUp · waiting for vault");
+					return false;
+				}
+				const entry = this.settings.baseline[path];
+				if (entry && matchesStat(entry, file.stat)) entry.mtime = file.stat.mtime;
+			}
+			this.awaitingIndex.delete(path);
+		}
 		const local = this.localFiles();
 		if (pathsDiffer(local, remote)) {
 			this.setStatus("SyncUp · paths differ");
@@ -190,7 +208,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 		this.settings.baseline = result.baseline;
 		for (const path of this.savedDuringSync) {
 			const entry = result.baseline[path];
-			if (entry) entry.mtime = -1;
+			if (entry && !await this.isDelayedWriteEvent(path, entry)) entry.mtime = -1;
 		}
 		const succeeded = !result.yielded && !result.abort && result.errors.length === 0;
 		const current = this.settings.renames ?? [];
@@ -251,8 +269,11 @@ export default class SyncUpNotesPlugin extends Plugin {
 			const expected = planned.get(path);
 			const current = this.app.vault.getAbstractFileByPath(path);
 			if (this.changed.has(path)) throw new SyncYield();
-			if (!current && !expected) return;
-			if (!(current instanceof TFile) || !expected || current.stat.size !== expected.size || current.stat.mtime !== expected.mtime) throw new SyncYield();
+			const diskStat = await this.app.vault.adapter.stat(path);
+			if (this.changed.has(path)) throw new SyncYield();
+			if (!current && !expected && !diskStat) return;
+			if (!diskStat || !expected || !matchesStat(expected, diskStat)) throw new SyncYield();
+			if (!(current instanceof TFile) || current.stat.size !== expected.size || current.stat.mtime !== expected.mtime) throw new SyncYield();
 
 			// A mobile editor can be ahead of the vault even before the listing starts.
 			const views = this.app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view)
@@ -267,10 +288,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 			assertCurrent,
 			revisions,
 			read: (path) => this.readFile(path),
-			write: async (path, body) => {
-				await assertCurrent(path);
-				return this.writeFile(path, body);
-			},
+			write: (path, body) => this.writeFile(path, body, () => assertCurrent(path)),
 			removeLocal: async (path) => {
 				await assertCurrent(path);
 				return this.removeFile(path);
@@ -321,6 +339,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 		const partial = partialFile(root.modules, root.base, vaultPath);
 		try {
 			const offset = preparePartial(root.modules, partial, file.etag, file.size);
+			let expectedSize = file.size;
 			const etag = await streamDownload(
 				root.modules,
 				vaultFile(root.modules, root.base, vaultPath),
@@ -328,15 +347,13 @@ export default class SyncUpNotesPlugin extends Plugin {
 				dav.fileURL(vaultPath),
 				{ Authorization: dav.authHeader() },
 				offset,
-				guard,
+				async () => {
+					expectedSize = root.modules.fs.statSync(partial).size;
+					await guard();
+				},
 			);
 			forgetPartialMeta(root.modules, partial);
-			for (let attempt = 0; attempt < 50; attempt++) {
-				const found = this.app.vault.getAbstractFileByPath(vaultPath);
-				if (found instanceof TFile) return { size: found.stat.size, mtime: found.stat.mtime, etag };
-				await new Promise((resolve) => window.setTimeout(resolve, 100));
-			}
-			throw new Error(`missing ${vaultPath}`);
+			return { ...await this.installedStat(vaultPath, expectedSize), etag };
 		} finally {
 			this.applyingPath = undefined;
 		}
@@ -374,15 +391,10 @@ export default class SyncUpNotesPlugin extends Plugin {
 			if (exists) await adapter.remove(vaultPath);
 			await adapter.rename(partial, vaultPath);
 			if (await adapter.exists(metaPath)) await adapter.remove(metaPath);
+			return { ...await this.installedStat(vaultPath, file.size), etag: file.etag };
 		} finally {
 			this.applyingPath = undefined;
 		}
-		for (let attempt = 0; attempt < 50; attempt++) {
-			const found = this.app.vault.getAbstractFileByPath(vaultPath);
-			if (found instanceof TFile) return { size: found.stat.size, mtime: found.stat.mtime, etag: file.etag };
-			await new Promise((resolve) => window.setTimeout(resolve, 100));
-		}
-		throw new Error(`missing ${vaultPath}`);
 	}
 
 	private async adapterParents(path: string): Promise<void> {
@@ -403,20 +415,62 @@ export default class SyncUpNotesPlugin extends Plugin {
 		return new Uint8Array(await this.app.vault.readBinary(file));
 	}
 
-	private async writeFile(path: string, body: Uint8Array): Promise<{ size: number; mtime: number }> {
+	private async writeFile(path: string, body: Uint8Array, guard: () => Promise<void>): Promise<{ size: number; mtime: number }> {
 		const data = copyBuffer(body);
+		if (!this.app.vault.getAbstractFileByPath(path)) await this.ensureParents(path);
+		await guard();
 		this.applyingPath = path;
 		try {
 			const existing = this.app.vault.getAbstractFileByPath(path);
 			if (existing instanceof TFile) await this.app.vault.modifyBinary(existing, data);
-			else {
-				await this.ensureParents(path);
-				await this.app.vault.createBinary(path, data);
-			}
+			else await this.app.vault.createBinary(path, data);
+			return await this.installedStat(path, body.length, body);
 		} finally {
 			this.applyingPath = undefined;
 		}
-		return this.statFile(path);
+	}
+
+	// A rename can finish before Obsidian updates the existing TFile. Never
+	// attach the new server ETag to the previous file's cached metadata.
+	private async installedStat(path: string, size: number, body?: Uint8Array) {
+		const disk = await this.app.vault.adapter.stat(path);
+		if (!disk || disk.type !== "file") throw new SyncYield();
+		let mtime = disk.mtime;
+		for (let attempt = 0; attempt < 10; attempt++) {
+			const file = this.app.vault.getAbstractFileByPath(path);
+			if (file instanceof TFile && matchesStat(file.stat, disk)) {
+				mtime = file.stat.mtime;
+				break;
+			}
+			if (attempt === 9) this.awaitingIndex.add(path);
+			else await new Promise(resolve => setTimeout(resolve, 100));
+		}
+		// Keep the incoming revision as the parent if another save landed
+		// during installation. A late watcher alone is not a local edit.
+		const verify = body && size <= CHUNK_BYTES && /\.md$/i.test(path);
+		if (size === disk.size && (!verify || await this.matchesBody(path, body))) {
+			this.installed.add(path);
+			return { size, mtime };
+		}
+		this.onVaultChange();
+		return { size, mtime: -1 };
+	}
+
+	private async matchesBody(path: string, body: Uint8Array) {
+		const actual = new Uint8Array(await this.app.vault.adapter.readBinary(path));
+		return actual.length === body.length && actual.every((byte, i) => byte === body[i]);
+	}
+
+	private async isDelayedWriteEvent(path: string, entry: BaselineEntry): Promise<boolean> {
+		if (entry.size > CHUNK_BYTES || !this.installed.has(path) || !/\.md$/i.test(path) || !globalThis.crypto?.subtle) return false;
+		try {
+			const file = this.file(path);
+			if (!matchesStat(file.stat, entry)) return false;
+			const digest = await crypto.subtle.digest("SHA-256", await this.app.vault.readBinary(file));
+			return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") === entry.etag;
+		} catch {
+			return false;
+		}
 	}
 
 	private async removeFile(path: string): Promise<void> {
@@ -657,4 +711,8 @@ function failureText(error: unknown): string {
 	if (error instanceof QuotaError) return "storage is full";
 	if (error instanceof TooLargeError) return "a file is too large for the server";
 	return error instanceof Error ? error.message : "sync failed";
+}
+
+function matchesStat(a: { size: number; mtime: number }, b: { size: number; mtime: number }) {
+	return a.size === b.size && Math.round(a.mtime) === Math.round(b.mtime);
 }

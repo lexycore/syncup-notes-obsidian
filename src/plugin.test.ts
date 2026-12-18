@@ -40,6 +40,10 @@ function mobile() {
 		plugin.app = {
 			workspace: { getLeavesOfType: () => [{ view }] },
 			vault: {
+				adapter: {
+					stat: async path => path === file.path ? { type: "file", ...file.stat } : null,
+					readBinary: async () => new TextEncoder().encode(disk).buffer,
+				},
 				getFiles: () => [file],
 				getAbstractFileByPath: path => path === file.path ? file : null,
 				read: async () => disk,
@@ -244,4 +248,91 @@ test("stale revision write yields without touching the local note", async () => 
 	assert.equal(vault.disk(), "local");
 	assert.equal(vault.remote(), "A");
 	assert.deepEqual(plugin.settings.retries, {});
+});
+
+test("desktop downloads survive a stale TFile and a delayed modify event before the next server edit", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	plugin.running = true;
+	plugin.streamRoot = () => ({});
+	const obs = plugin.app.vault;
+	const [file] = obs.getFiles();
+	let physical = { type: "file", ...file.stat };
+	obs.adapter.stat = async () => physical;
+	const modify = obs.modifyBinary;
+	obs.modifyBinary = async (target, bytes) => {
+		const old = target.stat;
+		await modify(target, bytes);
+		const latest = target.stat;
+		physical = { type: "file", size: latest.size, mtime: latest.mtime - 0.1 };
+		target.stat = old;
+		setTimeout(() => { target.stat = latest; }, 5);
+	};
+	const save = plugin.saveData;
+	plugin.saveData = async data => {
+		await save(data);
+		plugin.onVaultChange(file.path);
+	};
+	await plugin.syncVault();
+	for (const length of [513, 522, 668, 679]) {
+		vault.publish("x".repeat(length));
+		await plugin.syncVault();
+		assert.equal(vault.disk().length, length);
+		assert.equal(plugin.settings.baseline[file.path].mtime, file.stat.mtime);
+		assert.equal(plugin.settings.baseline[file.path].size, length);
+	}
+	assert.deepEqual(vault.requests.filter(req => req.method !== "PROPFIND").map(req => req.method), ["GET", "GET", "GET", "GET"]);
+});
+
+test("a save not yet visible to Obsidian prevents replacing the disk file", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	await plugin.syncVault();
+	vault.publish("AX");
+	plugin.app.vault.adapter.stat = async () => ({ type: "file", size: 2, mtime: 2 });
+	assert.equal(await plugin.syncVault(), false);
+	assert.equal(vault.disk(), "A");
+});
+
+test("a real edit racing a same-length download stays dirty even in one filesystem tick", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	await plugin.syncVault();
+	vault.publish("AX");
+	const obs = plugin.app.vault;
+	const modify = obs.modifyBinary;
+	obs.modifyBinary = async (file, bytes) => {
+		await modify(file, bytes);
+		vault.edit("AB");
+		file.stat.mtime--;
+	};
+	await plugin.syncVault();
+	assert.equal(vault.disk(), "AB");
+	assert.equal(plugin.settings.baseline["note.md"].mtime, -1);
+	await plugin.syncVault();
+	assert.equal(vault.remote(), "AB");
+});
+
+test("a watcher timeout keeps the real incoming stat and blocks stale upload planning", async () => {
+	const vault = versionedMobile();
+	const plugin = vault.open();
+	await plugin.syncVault();
+	const obs = plugin.app.vault;
+	const [file] = obs.getFiles();
+	const modify = obs.modifyBinary;
+	let physical = file.stat;
+	obs.adapter.stat = async () => ({ type: "file", ...physical });
+	obs.modifyBinary = async (target, bytes) => {
+		const old = target.stat;
+		await modify(target, bytes);
+		physical = target.stat;
+		target.stat = old;
+	};
+	vault.publish("AA");
+	await plugin.syncVault();
+	assert.equal(plugin.settings.baseline["note.md"].mtime, physical.mtime);
+	assert.equal(await plugin.syncVault(), false);
+	file.stat = physical;
+	assert.equal(await plugin.syncVault(), true);
+	assert.equal(vault.requests.filter(req => req.method === "PUT").length, 0);
 });
