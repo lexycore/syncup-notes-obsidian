@@ -112,3 +112,32 @@ test("auth, quota, and size errors are distinct", async () => {
 function text(status: number, body: string, headers: Record<string, string> = {}): HttpResponse {
 	return { status, headers, body: new TextEncoder().encode(body) };
 }
+
+test("versioned notes advertise the base and join branches without uploading Markdown", async () => {
+	const config = { server: "https://syncup.ru/webdav", folder: "alkov", username: "test", password: "test" };
+	const dav = new WebDav(async req => {
+		if (req.method === "PROPFIND") {
+			return { ...text(207, xml.replace("<d:getcontentlength>", "<s:revision>C</s:revision><d:getcontentlength>")), headers: { "X-Syncup-Revisions": "1" } };
+		}
+		assert.equal(req.method, "POST");
+		assert.equal(req.body, undefined);
+		assert.equal(req.headers["If-Match"], '"abc"');
+		assert.equal(req.headers["X-Syncup-Base"], "C");
+		assert.equal(req.headers["X-Syncup-Merge"], "D");
+		assert.equal(req.headers["X-Syncup-Merge-Base"], "A");
+		return { status: 204, headers: { ETag: '"abc"', "X-Syncup-Revision": "E" }, body: new Uint8Array() };
+	}, config);
+	const listing = await dav.list();
+	assert.equal(listing.revisions, true);
+	assert.equal(listing.files[0].revision, "C");
+	const result = await dav.put("note.md", new Uint8Array([99]), "abc", { id: "E", client: "phone", base: "C", merge: "D", mergeBase: "A" });
+	assert.deepEqual(result, { etag: "abc", revision: "E" });
+});
+
+test("a missing revision acknowledgement is not success", async () => {
+	const dav = new WebDav(async req => {
+		assert.equal(req.headers["X-Syncup-Base"], "-");
+		return text(201, "");
+	}, { server: "https://syncup.ru/webdav", folder: "", username: "test", password: "test" });
+	await assert.rejects(dav.put("note.md", new Uint8Array(), undefined, { id: "A", client: "phone", base: "" }), /unconfirmed/);
+});

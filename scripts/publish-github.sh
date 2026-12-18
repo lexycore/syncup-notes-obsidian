@@ -39,7 +39,7 @@ git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${repo}.git" HEAD:re
 if gh release view "$version" --repo "$repo" >/dev/null 2>&1; then
 	echo "GitHub release ${version} already exists"
 else
-	gh release create "$version" --repo "$repo" --title "$version" --notes "SyncUp Notes ${version}" \
+	gh release create "$version" --repo "$repo" --title "$version" --notes "SyncUp Notes ${version} · Build ${CI_PIPELINE_ID} · ${CI_COMMIT_SHA}" \
 		main.js manifest.json styles.css
 	echo "Created GitHub release ${version}"
 fi

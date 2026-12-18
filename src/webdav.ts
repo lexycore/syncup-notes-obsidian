@@ -44,7 +44,16 @@ export class TooLargeError extends Error {
 	}
 }
 
+export interface RevisionWrite {
+	id: string;
+	client: string;
+	base: string;
+	merge?: string;
+	mergeBase?: string;
+}
+
 export interface RemoteListing {
+	revisions?: boolean;
 	files: RemoteFile[];
 	fileLimit?: number;
 	resume: boolean;
@@ -58,6 +67,7 @@ export interface WebDavConfig {
 }
 
 export interface RemoteFile {
+	revision?: string;
 	path: string;
 	size: number;
 	mtime: number;
@@ -80,19 +90,32 @@ export class WebDav {
 			files: filesFromPropfind(new TextDecoder().decode(response.body), prefixPath(this.config)),
 			fileLimit: limit || undefined,
 			resume: header(response.headers, "x-syncup-resume") === "1",
+			revisions: header(response.headers, "x-syncup-revisions") === "1",
 		};
 	}
 
-	async put(path: string, body: Uint8Array, match?: string): Promise<{ etag: string }> {
+	async put(path: string, body: Uint8Array, match?: string, revision?: RevisionWrite): Promise<{ etag: string; revision?: string }> {
 		const headers: Record<string, string> = {};
 		if (match) headers["If-Match"] = `"${match}"`;
-		const response = await this.request("PUT", fileUrl(this.config, path), headers, body);
-		return { etag: cleanEtag(header(response.headers, "etag")) };
+		if (revision) {
+			headers["X-Syncup-Revision"] = revision.id;
+			headers["X-Syncup-Client"] = revision.client;
+			headers["X-Syncup-Base"] = revision.base || "-";
+			if (revision.merge) {
+				headers["X-Syncup-Merge"] = revision.merge;
+				headers["X-Syncup-Merge-Base"] = revision.mergeBase || "-";
+			}
+		}
+		const response = await this.request(revision?.merge ? "POST" : "PUT", fileUrl(this.config, path), headers, revision?.merge ? undefined : body);
+		const confirmed = header(response.headers, "x-syncup-revision");
+		if (revision && confirmed !== revision.id) throw new Error("unconfirmed note revision");
+		return { etag: cleanEtag(header(response.headers, "etag")), ...(confirmed && { revision: confirmed }) };
 	}
 
-	async get(path: string): Promise<{ body: Uint8Array; etag: string }> {
+	async get(path: string): Promise<{ body: Uint8Array; etag: string; revision?: string }> {
 		const response = await this.request("GET", fileUrl(this.config, path));
-		return { body: response.body, etag: cleanEtag(header(response.headers, "etag")) };
+		const revision = header(response.headers, "x-syncup-revision");
+		return { body: response.body, ...(revision && { revision }), etag: cleanEtag(header(response.headers, "etag")) };
 	}
 
 	async getRange(path: string, start: number, end: number): Promise<Uint8Array> {
@@ -145,7 +168,9 @@ export function filesFromPropfind(xml: string, prefix: string): RemoteFile[] {
 		const href = tagText(block, "href");
 		const path = vaultPath(href, root);
 		if (!path) continue;
+		const revision = tagText(block, "revision").trim();
 		files.push({
+			...(revision && { revision }),
 			path,
 			size: Number(tagText(block, "getcontentlength")) || 0,
 			mtime: Date.parse(tagText(block, "getlastmodified")) || 0,
