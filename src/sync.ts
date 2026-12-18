@@ -3,6 +3,7 @@ import { MAX_UPLOAD_BYTES, transferKey, type Action, type BaselineEntry } from "
 import { AuthError, ConflictError, QuotaError, TooLargeError } from "./webdav.ts";
 
 export interface SyncIO {
+	assertCurrent?(path: string): Promise<void>;
 	read(path: string): Promise<Uint8Array>;
 	write(path: string, body: Uint8Array): Promise<{ size: number; mtime: number }>;
 	removeLocal(path: string): Promise<void>;
@@ -100,30 +101,22 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 			if ((action.size ?? 0) > MAX_UPLOAD_BYTES && !io.streamPut) {
 				throw new Error("open the desktop app to upload files over 64 MB");
 			}
-			if (io.streamPut && (action.size ?? 0) > MAX_UPLOAD_BYTES) {
-				try {
-					const put = await io.streamPut(action.path, action.match);
-					const stat = await io.stat(action.path);
-					baseline[action.path] = { size: stat.size, mtime: stat.mtime, etag: put.etag };
-				} catch (error) {
-					if (!(error instanceof ConflictError) || !action.match) throw error;
-					await keepLocalCopy(action.path, await io.read(action.path), io, baseline, conflicts);
-				}
-				return;
-			}
-			const body = await io.read(action.path);
+			// Pair the acknowledgement with the version we sent, even if the
+			// editor saved a later version while the request was in flight.
+			const stat = await io.stat(action.path);
 			try {
-				const put = await io.put(action.path, body, action.match);
-				const stat = await io.stat(action.path);
-				baseline[action.path] = { size: stat.size, mtime: stat.mtime, etag: put.etag };
+				const put = io.streamPut && (action.size ?? 0) > MAX_UPLOAD_BYTES
+					? await io.streamPut(action.path, action.match)
+					: await putVerified(io, action.path, await readStable(io, action.path, stat), action.match);
+				baseline[action.path] = { ...stat, etag: put.etag };
 			} catch (error) {
 				if (!(error instanceof ConflictError) || !action.match) throw error;
-				await keepLocalCopy(action.path, body, io, baseline, conflicts);
+				await keepLocalCopy(action.path, stat, io, baseline, conflicts);
 			}
 			return;
 		}
 		case "conflict": {
-			await keepLocalCopy(action.path, await io.read(action.path), io, baseline, conflicts);
+			await keepLocalCopy(action.path, await io.stat(action.path), io, baseline, conflicts);
 			return;
 		}
 		case "download": {
@@ -160,24 +153,57 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 	}
 }
 
-async function keepLocalCopy(path: string, localBody: Uint8Array, io: SyncIO, baseline: Record<string, BaselineEntry>, conflicts: string[]): Promise<void> {
+type LocalStat = Pick<BaselineEntry, "size" | "mtime">;
+
+async function readStable(io: SyncIO, path: string, before: LocalStat): Promise<Uint8Array> {
+	const body = await io.read(path);
+	const after = await io.stat(path);
+	if (after.size !== before.size || after.mtime !== before.mtime) throw new SyncYield();
+	return body;
+}
+
+async function putVerified(io: SyncIO, path: string, body: Uint8Array, match?: string): Promise<{ etag: string }> {
+	try {
+		return await io.put(path, body, match);
+	} catch (error) {
+		if (error instanceof ConflictError || error instanceof AuthError || error instanceof QuotaError ||
+			error instanceof TooLargeError || error instanceof SyncYield) throw error;
+		// A lost response can otherwise make our own write look like a
+		// concurrent edit on the next sync. Only accept an exact match.
+		const remote = await io.get(path).catch(() => null);
+		if (remote?.etag && sameBytes(body, remote.body)) return { etag: remote.etag };
+		throw error;
+	}
+}
+
+async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline: Record<string, BaselineEntry>, conflicts: string[]): Promise<void> {
+	const localBody = await readStable(io, path, stat);
+	async function checkLocal() {
+		if (!sameBytes(localBody, await readStable(io, path, stat))) throw new SyncYield();
+		await io.assertCurrent?.(path);
+	}
 	let server: { body: Uint8Array; etag: string } | null = null;
 	try {
 		server = await io.get(path);
 	} catch (error) {
 		if (!gone(error)) throw error;
 	}
+	await checkLocal();
 	if (server) {
 		const choice = draftChoice(localBody, server.body, baseline[path]?.size ?? 0);
 		if (choice === "same") {
-			const stat = await io.stat(path);
 			baseline[path] = { size: stat.size, mtime: stat.mtime, etag: server.etag };
 			return;
 		}
 		if (choice === "local") {
-			const put = await io.put(path, localBody);
-			const stat = await io.stat(path);
-			baseline[path] = { size: stat.size, mtime: stat.mtime, etag: put.etag };
+			if (!server.etag) throw new Error("missing server ETag");
+			try {
+				const put = await putVerified(io, path, localBody, server.etag);
+				baseline[path] = { ...stat, etag: put.etag };
+			} catch (error) {
+				if (error instanceof ConflictError) throw new SyncYield();
+				throw error;
+			}
 			return;
 		}
 		if (choice === "server") {
@@ -187,17 +213,21 @@ async function keepLocalCopy(path: string, localBody: Uint8Array, io: SyncIO, ba
 		}
 	}
 	const copy = await unusedCopy(path, io);
+	await checkLocal();
 	const saved = await io.write(copy, localBody);
-	const put = await io.put(copy, localBody);
-	baseline[copy] = { size: saved.size, mtime: saved.mtime, etag: put.etag };
 	conflicts.push(copy);
+	await checkLocal();
 	if (!server) {
 		await io.removeLocal(path);
 		delete baseline[path];
-		return;
+	} else {
+		const written = await io.write(path, server.body);
+		baseline[path] = { size: written.size, mtime: written.mtime, etag: server.etag };
 	}
-	const written = await io.write(path, server.body);
-	baseline[path] = { size: written.size, mtime: written.mtime, etag: server.etag };
+	// The copy is safe locally. If uploading it fails, the next plan
+	// retries that file without resolving the original conflict again.
+	const put = await putVerified(io, copy, localBody);
+	baseline[copy] = { size: saved.size, mtime: saved.mtime, etag: put.etag };
 }
 
 async function unusedCopy(path: string, io: SyncIO): Promise<string> {
@@ -221,10 +251,6 @@ function conflictName(path: string, n: number): string {
 	const ext = dot > 0 ? base.slice(dot) : "";
 	const suffix = n === 1 ? " (conflict)" : ` (conflict ${n})`;
 	return `${dir}${stem}${suffix}${ext}`;
-}
-
-export function incomingReplacesEditor(editor: Uint8Array, incoming: Uint8Array): boolean {
-	return !sameBytes(editor, incoming) && embeds(editor, incoming);
 }
 
 function draftChoice(local: Uint8Array, server: Uint8Array, baselineSize: number): "local" | "server" | "same" | "conflict" {

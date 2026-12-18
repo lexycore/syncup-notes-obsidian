@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MAX_UPLOAD_BYTES, type Action, type BaselineEntry } from "./plan.ts";
-import { execute, incomingReplacesEditor, type SyncIO } from "./sync.ts";
+import { MAX_UPLOAD_BYTES, planSync, type Action, type BaselineEntry } from "./plan.ts";
+import { execute, SyncYield, type SyncIO } from "./sync.ts";
 import { ConflictError, QuotaError, TooLargeError } from "./webdav.ts";
 
 test("a change during a sync stops the run so the new plan can start", async () => {
@@ -197,15 +197,6 @@ test("a conflict keeps both sides when the local note shrank", async () => {
 	assert.deepEqual(result.conflicts, ["note (conflict).md"]);
 });
 
-test("an open editor takes the incoming text only when it is an older draft", () => {
-	const older = new TextEncoder().encode("System Design ");
-	const incoming = new TextEncoder().encode("воркшоп по System Design ");
-	const ahead = new TextEncoder().encode("воркшоп по System Design про ML");
-	assert.equal(incomingReplacesEditor(older, incoming), true);
-	assert.equal(incomingReplacesEditor(incoming, incoming), false);
-	assert.equal(incomingReplacesEditor(ahead, incoming), false);
-});
-
 test("a conflict keeps the local edit beside the newer server file", async () => {
 	const writes: string[] = [];
 	const io = fake({
@@ -340,3 +331,118 @@ function fake(impl: Partial<SyncIO>): SyncIO {
 		...impl,
 	};
 }
+
+for (const lost of [false, true]) {
+	test(`typing during PUT converges without a copy (lost acknowledgement: ${lost})`, async () => {
+		const path = "note.md";
+		let local = "AB";
+		let remote = "A";
+		let mtime = 2;
+		const stat = () => ({ size: local.length, mtime });
+		const plan = (baseline: Record<string, BaselineEntry>) => planSync({
+			local: [{ path, ...stat() }],
+			remote: [{ path, size: remote.length, mtime, etag: remote }],
+			baseline,
+		});
+		const io = fake({
+			stat: async () => stat(),
+			read: async () => new TextEncoder().encode(local),
+			get: async () => ({ body: new TextEncoder().encode(remote), etag: remote }),
+			put: async (target, body, match) => {
+				assert.equal(target, path);
+				assert.equal(match, remote);
+				remote = new TextDecoder().decode(body);
+				if (remote === "AB") {
+					local = "AC";
+					mtime++;
+					if (lost) throw new Error("timeout");
+				}
+				return { etag: remote };
+			},
+		});
+		const before = { [path]: { size: 1, mtime: 1, etag: "A" } };
+		const first = await execute(plan(before), io, before);
+		assert.deepEqual(first.errors, []);
+		assert.deepEqual(first.baseline[path], { size: 2, mtime: 2, etag: "AB" });
+		const next = await execute(plan(first.baseline), io, first.baseline);
+		assert.deepEqual(next.errors, []);
+		assert.deepEqual(next.conflicts, []);
+		assert.equal(remote, "AC");
+		assert.equal(plan(next.baseline)[0].type, "unchanged");
+	});
+}
+
+test("a stale conflict GET cannot overwrite or copy a newer edit even with identical metadata", async () => {
+	let body = new Uint8Array([1]);
+	const writes: string[] = [];
+	const result = await execute([{ type: "conflict", path: "n.md", etag: "server" }], fake({
+		read: async () => body,
+		get: async () => {
+			body = new Uint8Array([3]);
+			return { body: new Uint8Array([2]), etag: "server" };
+		},
+		write: async (path) => { writes.push(path); return { size: 1, mtime: 1 }; },
+	}), {});
+	assert.equal(result.yielded, true);
+	assert.deepEqual(writes, []);
+	assert.deepEqual(result.errors, []);
+});
+
+test("an unsaved editor change prevents creating a conflict copy", async () => {
+	let written = false;
+	const result = await execute([{ type: "conflict", path: "n.md", etag: "server" }], fake({
+		assertCurrent: async () => { throw new SyncYield(); },
+		read: async () => new Uint8Array([1]),
+		get: async () => ({ body: new Uint8Array([2]), etag: "server" }),
+		write: async () => { written = true; return { size: 1, mtime: 1 }; },
+	}), {});
+	assert.equal(result.yielded, true);
+	assert.equal(written, false);
+});
+
+test("another server edit during conflict resolution requires a fresh plan", async () => {
+	let condition: string | undefined;
+	const result = await execute([{ type: "conflict", path: "n.md", etag: "listed" }], fake({
+		read: async () => new Uint8Array([1, 2]),
+		get: async () => ({ body: new Uint8Array([1]), etag: "fresh" }),
+		put: async (_path, _body, match) => { condition = match; throw new ConflictError(); },
+	}), {});
+	assert.equal(condition, "fresh");
+	assert.equal(result.yielded, true);
+	assert.deepEqual(result.baseline, {});
+	assert.deepEqual(result.conflicts, []);
+});
+
+test("a failed copy upload retries only the saved copy", async () => {
+	const path = "n.md";
+	const copy = "n (conflict).md";
+	const files = new Map([[path, new Uint8Array([1])]]);
+	const io = fake({
+		read: async (key) => files.get(key)!,
+		stat: async (key) => {
+			if (!files.has(key)) throw new Error("missing");
+			return { size: 1, mtime: 3 };
+		},
+		get: async (key) => {
+			if (key !== path) throw new Error("webdav 404");
+			return { body: new Uint8Array([2]), etag: "remote" };
+		},
+		write: async (key, body) => { files.set(key, body); return { size: 1, mtime: 3 }; },
+		put: async () => { throw new Error("offline"); },
+	});
+	const first = await execute([{ type: "conflict", path, etag: "remote" }], io, {});
+	assert.equal(first.errors.length, 1);
+	assert.deepEqual(first.conflicts, [copy]);
+	assert.equal(files.get(copy)?.[0], 1);
+	assert.equal(files.get(path)?.[0], 2);
+	const actions = planSync({
+		local: [...files.keys()].map((path) => ({ path, mtime: 3, size: 1 })),
+		remote: [{ path, mtime: 2, size: 1, etag: "remote" }],
+		baseline: first.baseline,
+	});
+	io.put = async (target) => { assert.equal(target, copy); return { etag: "uploaded" }; };
+	const second = await execute(actions, io, first.baseline);
+	assert.deepEqual(second.conflicts, []);
+	assert.deepEqual(second.transferred, [copy]);
+	assert.equal(second.baseline[copy].etag, "uploaded");
+});
