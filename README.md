@@ -1,27 +1,34 @@
 # SyncUp Notes
 
-Obsidian plugin that syncs a vault with [SyncUp](https://syncup.ru) over WebDAV. The id is `syncup-notes`.
+Sync your Obsidian vault with [SyncUp Notes](https://syncup.ru) on desktop, iPhone, iPad, and Android.
 
-Files in `.obsidian`, `.git`, and `node_modules` stay on the device. A file is uploaded when it fits the file size on the SyncUp plan. A larger file stays where it is, and Obsidian says which limit it passed. On desktop those files stream from disk, so Obsidian is not holding the whole file in memory. Sync runs while Obsidian is open: on startup, about two seconds after a save, and once a minute.
+## Install or update
 
-The open note and expanded folders are stored in `.syncup/view.json` and shared with the SyncUp Notes page. That folder is hidden in the file explorer. The web page picks up vault changes within a few seconds. Obsidian picks up a change made on the web on the next sync.
+1. Open **Settings → Community plugins** in Obsidian. Turn on community plugins if prompted.
+2. Select **Browse**, search for [SyncUp Notes](https://obsidian.md/plugins?id=syncup-notes), and select **Install**.
+3. Select **Enable** and open the plugin settings.
 
-## Desktop
+For updates, open **Settings → Community plugins**, select **Check for updates**, and update **SyncUp Notes**. Repeat on each device where you use the plugin.
 
-```sh
-npm install
-npm test
-npm run build
-```
+## Connect your vault
 
-Copy `main.js`, `manifest.json`, and `styles.css` into `<vault>/.obsidian/plugins/syncup-notes/`. Reload Obsidian, turn off Restricted mode, and enable SyncUp Notes.
+You need a SyncUp account and an application password from the SyncUp Notes page. Back up your vault before the first sync. Sync works in both directions, including file deletions.
 
-A merge to `main` builds `main.js` in CI, pushes this repo to [lexycore/syncup-notes-obsidian](https://github.com/lexycore/syncup-notes-obsidian), and, the first time that `manifest.json` version is seen, publishes a GitHub release of `main.js`, `manifest.json`, and `styles.css`. `main.js` is not committed. The GitLab variable `GITHUB_TOKEN` needs contents write on that repo. Add the new version to `versions.json` in the same change.
+- **Server** — `https://syncup.ru/webdav/`
+- **Email** — your SyncUp account email
+- **Application password** — the password you created for this device
+- **Remote folder** — leave this empty to sync the entire server vault, or enter the folder that corresponds to your local vault
 
-Settings: server `https://syncup.ru/webdav/`, the account email, the application password from the SyncUp Notes page, and the remote folder if this vault already lives in one.
+## What syncs
 
-## iPhone, iPad, and Android
+The plugin sends files to SyncUp when Obsidian opens, about two seconds after a save, and once a minute by default. On mobile, keep Obsidian open until sync finishes.
 
-Install BRAT from Community plugins. Run **Plugins: Add a beta plugin for testing** and point it at `lexycore/syncup-notes-obsidian`. Enable SyncUp Notes and enter the same settings.
+Files in `.obsidian`, `.git`, and `node_modules` stay on the device. Your SyncUp plan sets the maximum file size. Obsidian shows a notice when a file exceeds that limit.
 
-Opening Obsidian runs a sync. The phone does not keep syncing after you leave the app.
+The plugin shares the open note and expanded folders with the SyncUp Notes web page through `.syncup/view.json`. The web page picks up these changes within a few seconds. Obsidian reads changes from the web on the next sync.
+
+## Development
+
+Run `npm ci`, `npm test`, and `npm run build` to build the plugin locally.
+
+GitLab CI publishes the source to [GitHub](https://github.com/lexycore/syncup-notes-obsidian) on updates to `main`. For a new release, update the version in the manifest and package files and add the minimum compatible Obsidian version to `versions.json`. CI creates a GitHub release tagged with the exact manifest version and attaches `main.js`, `manifest.json`, and `styles.css`. Obsidian uses these files for installation and updates.
