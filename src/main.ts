@@ -147,7 +147,16 @@ export default class SyncUpNotesPlugin extends Plugin {
 			await this.saveData(this.settings);
 		}
 		const revisions = listing.revisions ? new NoteRevisions(dav, remote, this.settings, () => this.saveData(this.settings)) : undefined;
-		await revisions?.recover(this.settings.baseline);
+		const io = this.vaultIO(dav, local, revisions);
+		if (revisions) {
+			try {
+				await revisions.recover(this.settings.baseline, io, local);
+			} catch (error) {
+				if (!(error instanceof SyncYield)) throw error;
+				this.onVaultChange();
+				return false;
+			}
+		}
 		const renames = this.settings.renames ?? [];
 		const baseline = this.settings.baseline;
 		const actions = planSync({
@@ -167,7 +176,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 		}
 		const before = JSON.stringify(this.settings.baseline);
 		const beforeLimit = JSON.stringify(this.settings.overLimit ?? null);
-		const result = await execute(actions, this.vaultIO(dav, local, revisions), this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
+		const result = await execute(actions, io, this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
 			this.settings.baseline = baseline;
 			// A verification GET can confirm a PUT even when the response was lost.
 			const pending = this.settings.pendingNotes;

@@ -110,7 +110,7 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 			try {
 				const put = io.streamPut && (action.size ?? 0) > MAX_UPLOAD_BYTES
 					? await io.streamPut(action.path, action.match)
-					: await putVerified(io, action.path, await readStable(io, action.path, stat), action.match);
+					: await putVerified(io, action.path, await readStable(io, action.path, stat), stat, action.match);
 				baseline[action.path] = { ...stat, ...put };
 			} catch (error) {
 				if (!(error instanceof ConflictError) || !action.match) throw error;
@@ -165,8 +165,8 @@ async function readStable(io: SyncIO, path: string, before: LocalStat): Promise<
 	return body;
 }
 
-async function putVerified(io: SyncIO, path: string, body: Uint8Array, match?: string): Promise<{ etag: string; revision?: string }> {
-	if (io.revisions?.handles(path, body.length)) return io.revisions.put(path, body);
+async function putVerified(io: SyncIO, path: string, body: Uint8Array, stat: LocalStat, match?: string): Promise<{ etag: string; revision?: string }> {
+	if (io.revisions?.handles(path, body.length)) return io.revisions.put(path, body, stat);
 	try {
 		return await io.put(path, body, match);
 	} catch (error) {
@@ -189,7 +189,7 @@ async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline
 	const versioned = io.revisions?.handles(path, localBody.length) ? io.revisions : undefined;
 	if (versioned) {
 		await checkLocal();
-		const merged = await versioned.reconcile(path, localBody, baseline[path]);
+		const merged = await versioned.reconcile(path, localBody, stat, baseline[path]);
 		if (merged) {
 			baseline[path] = { ...stat, ...merged };
 			return;
@@ -215,7 +215,7 @@ async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline
 		if (choice === "local") {
 			if (!server.etag) throw new Error("missing server ETag");
 			try {
-				const put = await putVerified(io, path, localBody, server.etag);
+				const put = await putVerified(io, path, localBody, stat, server.etag);
 				baseline[path] = { ...stat, etag: put.etag };
 			} catch (error) {
 				if (error instanceof ConflictError) throw new SyncYield();
@@ -243,7 +243,7 @@ async function keepLocalCopy(path: string, stat: LocalStat, io: SyncIO, baseline
 	}
 	// The copy is safe locally. If uploading it fails, the next plan
 	// retries that file without resolving the original conflict again.
-	const put = await putVerified(io, copy, localBody);
+	const put = await putVerified(io, copy, localBody, saved);
 	baseline[copy] = { ...saved, ...put };
 }
 

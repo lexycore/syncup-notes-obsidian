@@ -1,10 +1,13 @@
-import { MAX_UPLOAD_BYTES, type BaselineEntry } from "./plan.ts";
+import { MAX_UPLOAD_BYTES, type BaselineEntry, type LocalFile } from "./plan.ts";
 import { AuthError, QuotaError, TooLargeError, ConflictError, type RemoteFile, type RevisionWrite, type WebDav } from "./webdav.ts";
-import { SyncYield } from "./sync.ts";
+import { SyncYield, type SyncIO } from "./sync.ts";
+
+type Snapshot = Pick<LocalFile, "size" | "mtime">;
+type Attempt = RevisionWrite & Snapshot & { etag: string };
 
 export interface RevisionState {
 	clientID?: string;
-	pendingRevisions?: Record<string, (RevisionWrite & { etag: string })[]>;
+	pendingRevisions?: Record<string, Attempt[]>;
 }
 
 export function uuid7(): string {
@@ -48,24 +51,73 @@ export class NoteRevisions {
 		return this.remote.get(path);
 	}
 
-	async recover(baseline: Record<string, BaselineEntry>) {
-		const pending = this.state.pendingRevisions;
-		if (!pending) return;
+	async recover(baseline: Record<string, BaselineEntry>, io: SyncIO, local: LocalFile[]) {
+		const pending = this.state.pendingRevisions ?? {};
+		const files = new Map(local.map(file => [file.path, file]));
 		let changed = false;
 		for (const [path, attempts] of Object.entries(pending)) {
 			const file = this.remote.get(path);
 			if (!file?.revision) continue;
-			if (attempts.some(attempt => attempt.id === file.revision && attempt.etag === file.etag)) {
+			if (await this.confirmMerge(path, file.revision, file.etag, attempts)) {
 				// Recheck the local bytes even if size and mtime did not change.
 				baseline[path] = { revision: file.revision, etag: file.etag, size: file.size, mtime: -1 };
 			} else if (attempts.some(attempt => attempt.base === file.revision)) {
 				// An older request may still win the race with a new one.
 				continue;
+			} else {
+				const snapshot = files.get(path);
+				if (snapshot) {
+					const ancestor = await this.confirmAncestor(file.revision, attempts, io, snapshot);
+					if (ancestor) {
+						baseline[path] = { revision: ancestor.id, etag: ancestor.etag, size: ancestor.size, mtime: ancestor.mtime };
+					} else if (baseline[path]) {
+						// An edit with the old timestamp must still go through conflict resolution.
+						baseline[path] = { ...baseline[path], mtime: -1 };
+					}
+				}
 			}
 			delete pending[path];
 			changed = true;
 		}
+		// A third device may be editing one parent of a metadata-only join.
+		// The same SHA after a real edit and revert is not a metadata-only join.
+		for (const { path, size, mtime } of local) {
+			const prior = baseline[path];
+			const file = this.remote.get(path);
+			if (!prior?.revision || !file?.revision || prior.revision === file.revision || prior.etag !== file.etag) continue;
+			if (size === prior.size && mtime === prior.mtime) continue;
+			if (await this.dav.hasAncestor(path, file.revision, prior.revision, prior.etag, true)) {
+				baseline[path] = { ...prior, revision: file.revision };
+				changed = true;
+			}
+		}
 		if (changed) await this.save();
+	}
+
+	private async confirmMerge(path: string, tip: string, etag: string, attempts: Attempt[]) {
+		if (attempts.some(item => item.id === tip && item.etag === etag)) return true;
+		for (const item of attempts) {
+			if (item.etag === etag && await this.dav.hasAncestor(path, tip, item.id, etag, true)) return true;
+		}
+		return false;
+	}
+
+	// Another device can advance the tip between a lost acknowledgement
+	// and the next listing. Only a proven ancestor still on disk is safe
+	// to fast-forward. A saved revert may have the same hash but a new mtime.
+	private async confirmAncestor(tip: string, attempts: Attempt[], io: SyncIO, snapshot: LocalFile) {
+		const { path, size, mtime } = snapshot;
+		const candidates = attempts.filter(item => item.size === size && item.mtime === mtime);
+		if (!candidates.length) return;
+		await io.assertCurrent?.(path);
+		const etag = await digest(await io.read(path));
+		for (const item of candidates) {
+			if (item.etag !== etag || !await this.dav.hasAncestor(path, tip, item.id, etag)) continue;
+			await io.assertCurrent?.(path);
+			if (await digest(await io.read(path)) !== etag) throw new SyncYield();
+			await io.assertCurrent?.(path);
+			return item;
+		}
 	}
 
 	async moved(from: string, to: string) {
@@ -80,31 +132,31 @@ export class NoteRevisions {
 		}
 	}
 
-	async reconcile(path: string, body: Uint8Array, prior?: BaselineEntry) {
+	async reconcile(path: string, body: Uint8Array, stat: Snapshot, prior?: BaselineEntry) {
 		const file = this.remote.get(path);
 		if (!file?.revision) throw new SyncYield();
 		const etag = await digest(body);
 		if (file.etag !== etag) return undefined;
 		if (prior?.revision === file.revision) return { etag, revision: file.revision };
-		return this.send(path, body, file, etag, prior?.revision ?? "");
+		return this.send(path, body, stat, file, etag, prior?.revision ?? "");
 	}
 
-	async put(path: string, body: Uint8Array) {
+	async put(path: string, body: Uint8Array, stat: Snapshot) {
 		const file = this.remote.get(path);
 		if (file && !file.revision) throw new SyncYield();
 		const etag = await digest(body);
 		if (file?.etag === etag) return { etag, revision: file.revision };
-		return this.send(path, body, file, etag);
+		return this.send(path, body, stat, file, etag);
 	}
 
-	private async send(path: string, body: Uint8Array, file: RemoteFile | undefined, etag: string, mergeBase?: string) {
+	private async send(path: string, body: Uint8Array, stat: Snapshot, file: RemoteFile | undefined, etag: string, mergeBase?: string) {
 		const base = file?.revision ?? "";
 		const client = this.state.clientID ??= uuid7();
 		const pending = this.state.pendingRevisions ??= {};
 		const attempts = pending[path] ??= [];
 		let write = attempts.find(item => item.base === base && item.etag === etag && item.mergeBase === mergeBase);
 		if (!write) {
-			write = { id: uuid7(), client, base, etag, ...(mergeBase !== undefined && { merge: uuid7(), mergeBase }) };
+			write = { size: stat.size, mtime: stat.mtime, id: uuid7(), client, base, etag, ...(mergeBase !== undefined && { merge: uuid7(), mergeBase }) };
 			attempts.push(write);
 		}
 		await this.save();

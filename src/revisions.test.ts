@@ -18,13 +18,13 @@ test("a stale competing attempt does not discard an earlier upload still in flig
 		put: async () => { throw new ConflictError(); },
 	} as unknown as WebDav;
 	const journal = new NoteRevisions(dav, [initial], state, async () => {});
-	await assert.rejects(journal.put(path, bytes("C")), { name: "SyncYield" });
+	await assert.rejects(journal.put(path, bytes("C"), { size: 1, mtime: 2 }), { name: "SyncYield" });
 	const middle = state.pendingRevisions![path][0].id;
-	await journal.recover({ [path]: initial });
-	await assert.rejects(journal.put(path, bytes("F")), { name: "SyncYield" });
+	await journal.recover({ [path]: initial }, {} as SyncIO, []);
+	await assert.rejects(journal.put(path, bytes("F"), { size: 1, mtime: 3 }), { name: "SyncYield" });
 	const restarted = new NoteRevisions(dav, [file("C", middle)], state, async () => {});
 	const baseline = { [path]: initial };
-	await restarted.recover(baseline);
+	await restarted.recover(baseline, {} as SyncIO, []);
 	assert.equal(baseline[path].revision, middle);
 	assert.equal(state.pendingRevisions![path], undefined);
 });
@@ -36,7 +36,7 @@ test("GET of another revision cannot acknowledge a timed-out PUT of identical by
 		get: async () => ({ ...file("C"), body: bytes("C") }),
 	} as unknown as WebDav;
 	const journal = new NoteRevisions(dav, [file("A")], state, async () => {});
-	await assert.rejects(journal.put(path, bytes("C")), /offline/);
+	await assert.rejects(journal.put(path, bytes("C"), { size: 1, mtime: 2 }), /offline/);
 	assert.equal(state.pendingRevisions![path].length, 1);
 });
 
@@ -81,3 +81,65 @@ for (const [mode, original, current] of [
 		assert.equal(result.baseline[path].revision, remote.revision);
 	});
 }
+
+for (const [mode, text, mtime, confirmed, expected] of [
+	["confirmed ancestor", "C", 2, true, "download"],
+	["unknown ancestor", "C", 2, false, "conflict"],
+	["same stat, new bytes", "F", 2, true, "conflict"],
+	["saved revert", "C", 3, true, "conflict"],
+] as const) {
+	test("an interrupted PUT followed by a newer server edit: " + mode, async () => {
+		const initial = file("A");
+		const tip = file("D");
+		const sent = uuid7();
+		const dav = {
+			hasAncestor: async (...args) => {
+				assert.deepEqual(args, [path, tip.revision, sent, hash("C")]);
+				return confirmed;
+			},
+		} as unknown as WebDav;
+		const state = { pendingRevisions: { [path]: [{ id: sent, base: initial.revision, client: uuid7(), etag: hash("C"), size: 1, mtime: 2 }] } };
+		const journal = new NoteRevisions(dav, [tip], state, async () => {});
+		const baseline = { [path]: initial };
+		const local = [{ path, size: 1, mtime }];
+		await journal.recover(baseline, { read: async () => bytes(text) } as SyncIO, local);
+		assert.equal(planSync({ local, remote: [tip], baseline })[0].type, expected);
+		if (expected === "download") assert.equal(baseline[path].revision, sent);
+	});
+}
+
+for (const pending of [false, true]) {
+	for (const pure of [false, true]) {
+		test(`revision with same hash, pending=${pending}, pure metadata merge=${pure}`, async () => {
+			const initial = file("A");
+			const parent = file("C");
+			const tip = file("C");
+			const state = pending ? { pendingRevisions: { [path]: [{ id: parent.revision, base: initial.revision, client: uuid7(), etag: parent.etag, size: 1, mtime: 2 }] } } : {};
+			const dav = {
+				hasAncestor: async (...args) => {
+					assert.deepEqual(args, [path, tip.revision, parent.revision, parent.etag, true]);
+					return pure;
+				},
+			} as unknown as WebDav;
+			const journal = new NoteRevisions(dav, [tip], state, async () => {});
+			const baseline = { [path]: pending ? initial : parent };
+			const local = [{ path, size: 1, mtime: 3 }];
+			await journal.recover(baseline, { read: async () => bytes("F") } as SyncIO, local);
+			assert.equal(planSync({ local, remote: [tip], baseline })[0].type, pure ? "upload" : "conflict");
+			if (pure) assert.equal(baseline[path].revision, tip.revision);
+		});
+	}
+}
+
+test("an edit while the ancestry probe is in flight keeps the journal for a fresh plan", async () => {
+	const initial = file("A");
+	const tip = file("D");
+	let text = "C";
+	const dav = { hasAncestor: async () => { text = "F"; return true; } } as unknown as WebDav;
+	const state = { pendingRevisions: { [path]: [{ id: uuid7(), base: initial.revision, client: uuid7(), etag: hash("C"), size: 1, mtime: 2 }] } };
+	const journal = new NoteRevisions(dav, [tip], state, async () => {});
+	const baseline = { [path]: initial };
+	await assert.rejects(journal.recover(baseline, { read: async () => bytes(text) } as SyncIO, [{ path, size: 1, mtime: 2 }]), { name: "SyncYield" });
+	assert.equal(state.pendingRevisions[path].length, 1);
+	assert.equal(baseline[path], initial);
+});
