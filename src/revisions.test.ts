@@ -143,3 +143,69 @@ test("an edit while the ancestry probe is in flight keeps the journal for a fres
 	assert.equal(state.pendingRevisions[path].length, 1);
 	assert.equal(baseline[path], initial);
 });
+
+test("rapid edits received by an idle desktop never become six conflict copies", async () => {
+	let disk = "start";
+	let clock = 1;
+	let baseline = { [path]: file(disk) };
+	const copies: string[] = [];
+	const writes: string[] = [];
+	const sync = async (size: number) => {
+		const text = "a".repeat(size);
+		const tip = file(text);
+		const local = [{ path, size: disk.length, mtime: clock }];
+		const io = {
+			revisions: new NoteRevisions({
+				put: async (target, body, _match, write) => {
+					writes.push(target);
+					return { etag: hash(new TextDecoder().decode(body)), revision: write.id };
+				},
+			} as unknown as WebDav, [tip], {}, async () => {}),
+			streamGet: async () => {
+				// renameSync already changed disk but the watcher still exposes the old TFile.
+				const cached = { size: disk.length, mtime: clock };
+				disk = text;
+				clock++;
+				return { ...cached, etag: tip.etag };
+			},
+			read: async () => bytes(disk),
+			stat: async target => {
+				if (target !== path) throw new Error("missing");
+				return { size: disk.length, mtime: clock };
+			},
+			get: async () => ({ ...tip, body: bytes(text) }),
+			write: async (target, body) => {
+				if (target !== path) {
+					copies.push(target);
+					return { size: body.length, mtime: clock };
+				}
+				disk = new TextDecoder().decode(body);
+				return { size: body.length, mtime: ++clock };
+			},
+		} as SyncIO;
+		const result = await execute(planSync({ local, remote: [tip], baseline }), io, baseline);
+		baseline = result.baseline;
+		assert.deepEqual(result.errors, []);
+		assert.equal(disk, text);
+	};
+	for (const [first, next] of [[513, 522], [668, 679], [821, 844], [1289, 1309], [1545, 1572], [1828, 1821]]) {
+		await sync(first);
+		await sync(next);
+	}
+	assert.deepEqual(copies, []);
+	assert.deepEqual(writes, []);
+	assert.equal(baseline[path].size, disk.length);
+	assert.equal(baseline[path].mtime, clock);
+});
+
+test("repair an old mismatched desktop checkpoint only with proof of the previous bytes", async () => {
+	const prior = { ...file("ABC"), size: 2 };
+	const tip = file("ABCD");
+	const local = [{ path, size: 3, mtime: 3 }];
+	for (const text of ["ABC", "ABX"]) {
+		const baseline = { [path]: prior };
+		const journal = new NoteRevisions({} as WebDav, [tip], {}, async () => {});
+		await journal.recover(baseline, { read: async () => bytes(text) } as SyncIO, local);
+		assert.equal(planSync({ local, remote: [tip], baseline })[0].type, text === "ABC" ? "download" : "conflict");
+	}
+});

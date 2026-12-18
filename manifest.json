@@ -1,7 +1,7 @@
 {
 	"id": "syncup-notes",
 	"name": "SyncUp Notes",
-	"version": "0.2.14",
+	"version": "0.2.15",
 	"minAppVersion": "1.12.3",
 	"description": "Sync a vault with SyncUp Notes.",
 	"author": "SyncUp",

@@ -123,7 +123,12 @@ async function apply(action: Action, io: SyncIO, baseline: Record<string, Baseli
 			return;
 		}
 		case "download": {
-			const transfer = io.streamGet ?? ((action.size ?? 0) > CHUNK_BYTES ? io.pull : undefined);
+			// Use the vault API for ordinary notes. A filesystem rename can finish
+			// before Obsidian updates its cached TFile, pairing a new ETag with
+			// the previous file's size and modification time.
+			const size = action.size ?? 0;
+			const vaultWrite = size <= CHUNK_BYTES && io.revisions?.handles(action.path, size);
+			const transfer = vaultWrite ? undefined : io.streamGet ?? (size > CHUNK_BYTES ? io.pull : undefined);
 			if (transfer) {
 				const saved = await transfer(action.path, { etag: action.etag ?? "", size: action.size ?? 0 });
 				const tip = io.revisions?.tip(action.path);

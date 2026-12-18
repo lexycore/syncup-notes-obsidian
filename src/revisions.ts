@@ -84,7 +84,19 @@ export class NoteRevisions {
 		for (const { path, size, mtime } of local) {
 			const prior = baseline[path];
 			const file = this.remote.get(path);
-			if (!prior?.revision || !file?.revision || prior.revision === file.revision || prior.etag !== file.etag) continue;
+			if (!prior?.revision || !file?.revision || prior.revision === file.revision) continue;
+			// Older desktop builds could pair the received SHA with a previous
+			// TFile's size. Only repair a provably inconsistent checkpoint.
+			if (size !== prior.size && this.handles(path, size)) {
+				const body = await io.read(path);
+				if (body.length === size && await digest(body) === prior.etag) {
+					await io.assertCurrent?.(path);
+					baseline[path] = { ...prior, size, mtime };
+					changed = true;
+					continue;
+				}
+			}
+			if (prior.etag !== file.etag) continue;
 			if (size === prior.size && mtime === prior.mtime) continue;
 			if (await this.dav.hasAncestor(path, file.revision, prior.revision, prior.etag, true)) {
 				baseline[path] = { ...prior, revision: file.revision };
