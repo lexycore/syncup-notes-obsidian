@@ -11,6 +11,7 @@ export interface SyncUpSettings {
 	syncOnStartup: boolean;
 	syncOnSave: boolean;
 	baseline: Record<string, BaselineEntry>;
+	pendingNotes?: Record<string, BaselineEntry>;
 	retries: Record<string, TransferAttempt>;
 	renames: RecordedRename[];
 	overLimit?: OverLimit;

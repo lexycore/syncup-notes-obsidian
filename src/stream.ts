@@ -187,7 +187,7 @@ function uploadOffset(client: Http, target: URL, headers: Record<string, string>
 	});
 }
 
-export function streamDownload(modules: NodeModules, dest: string, partial: string, url: string, headers: Record<string, string>, offset = 0): Promise<string> {
+export function streamDownload(modules: NodeModules, dest: string, partial: string, url: string, headers: Record<string, string>, offset = 0, beforeReplace?: () => Promise<void>): Promise<string> {
 	modules.fs.mkdirSync(modules.path.dirname(partial), { recursive: true });
 	modules.fs.mkdirSync(modules.path.dirname(dest), { recursive: true });
 	const target = new URL(url);
@@ -206,8 +206,9 @@ export function streamDownload(modules: NodeModules, dest: string, partial: stri
 			const out = modules.fs.createWriteStream(partial, { flags: rewrite ? "w" : "a" });
 			res.on("error", reject);
 			out.on("error", reject);
-			out.on("finish", () => {
+			out.on("finish", async () => {
 				try {
+					await beforeReplace?.();
 					modules.fs.renameSync(partial, dest);
 					resolve(cleanEtag(oneHeader(res.headers, "etag")));
 				} catch (error) {

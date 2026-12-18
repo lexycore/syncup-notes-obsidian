@@ -51,6 +51,11 @@ test("desktop upload and download stream the file without buffering it in the ca
 		assert.equal(await streamDownload(modules, dest, partial, url, {}), "abc");
 		assert.equal(fs.readFileSync(dest).toString(), payload.toString());
 		assert.equal(fs.existsSync(partial), false);
+		fs.writeFileSync(dest, "new draft");
+		await assert.rejects(streamDownload(modules, dest, partial, url, {}, 0, async () => {
+			throw new Error("changed");
+		}), /changed/);
+		assert.equal(fs.readFileSync(dest, "utf8"), "new draft");
 	} finally {
 		server.close();
 		fs.rmSync(dir, { recursive: true, force: true });

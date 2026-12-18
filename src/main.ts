@@ -10,7 +10,7 @@ import { parentFolders } from "./folders";
 import { deleteCount, ignored, MAX_TRANSFER_ATTEMPTS, nextOverLimit, overLimitNotice, pathsDiffer, planSync, rememberRename, retainRenames, type BaselineEntry, type LocalFile, type TransferAttempt } from "./plan";
 import { SyncUpSettingTab, DEFAULT_SETTINGS, type SyncUpSettings } from "./settings";
 import { desktopModules, forgetPartialMeta, partialFile, preparePartial, streamDownload, streamUpload, vaultFile, type NodeModules } from "./stream";
-import { execute, incomingReplacesEditor, SyncYield, type SyncIO, type SyncProgress } from "./sync";
+import { execute, SyncYield, type SyncIO, type SyncProgress } from "./sync";
 import { encodeView, openFolders, parseView, snapshot, syncFolders, VIEW_PATH, type FolderToggle, type ViewState } from "./viewstate";
 import { AuthError, QuotaError, TooLargeError, WebDav, type HttpRequest, type HttpResponse } from "./webdav";
 
@@ -22,7 +22,10 @@ export default class SyncUpNotesPlugin extends Plugin {
 	private statusEl: HTMLElement | null = null;
 	private saveTimer: number | null = null;
 	private intervalTimer: number | null = null;
-	private applying = false;
+	private applyingPath?: string;
+	private changed = new Set<string>();
+	private savedDuringSync = new Set<string>();
+	private retryPending = false;
 	private running = false;
 	private queued = false;
 	private viewReady = false;
@@ -43,6 +46,9 @@ export default class SyncUpNotesPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("modify", (file) => this.onVaultChange(file.path)));
 		this.registerEvent(this.app.vault.on("delete", (file) => this.onVaultChange(file.path)));
 		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => void this.noteRename(file.path, oldPath)));
+		this.registerEvent(this.app.workspace.on("editor-change", (_editor, info) => {
+			if (this.running && info.file) this.changed.add(info.file.path);
+		}));
 		this.armInterval();
 		this.app.workspace.onLayoutReady(() => {
 			this.registerInterval(window.setInterval(() => void this.publishExplorer(), 1000));
@@ -117,11 +123,27 @@ export default class SyncUpNotesPlugin extends Plugin {
 		const listing = await dav.list();
 		this.serverResume = listing.resume;
 		const remote = listing.files;
+		this.changed.clear();
+		this.savedDuringSync.clear();
 		const local = this.localFiles();
 		if (pathsDiffer(local, remote)) {
 			this.setStatus("SyncUp · paths differ");
 			new Notice("SyncUp Notes: this vault and the server folder don't match, so nothing was changed.");
 			return false;
+		}
+		// A mobile app may be suspended after the server commits but before
+		// the PUT response arrives. SyncUp file ETags are SHA-256 of the bytes.
+		const pending = this.settings.pendingNotes;
+		if (pending && Object.keys(pending).length) {
+			for (const file of remote) {
+				const sent = pending[file.path];
+				if (sent && sent.etag === file.etag && sent.size === file.size && this.app.vault.getAbstractFileByPath(file.path) instanceof TFile) {
+					// Recheck even a same-length edit within one filesystem clock tick.
+					this.settings.baseline[file.path] = { ...sent, mtime: -1 };
+				}
+			}
+			delete this.settings.pendingNotes;
+			await this.saveData(this.settings);
 		}
 		const renames = this.settings.renames ?? [];
 		const baseline = this.settings.baseline;
@@ -142,11 +164,15 @@ export default class SyncUpNotesPlugin extends Plugin {
 		}
 		const before = JSON.stringify(this.settings.baseline);
 		const beforeLimit = JSON.stringify(this.settings.overLimit ?? null);
-		const result = await execute(actions, this.vaultIO(dav), this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
+		const result = await execute(actions, this.vaultIO(dav, local), this.settings.baseline, (update) => this.showProgress(update), async (baseline) => {
 			this.settings.baseline = baseline;
 			await this.saveData(this.settings);
 		}, () => this.queued);
 		this.settings.baseline = result.baseline;
+		for (const path of this.savedDuringSync) {
+			const entry = result.baseline[path];
+			if (entry) entry.mtime = -1;
+		}
 		const succeeded = !result.yielded && !result.abort && result.errors.length === 0;
 		const current = this.settings.renames ?? [];
 		const changedDuring = JSON.stringify(current) !== JSON.stringify(renames);
@@ -184,9 +210,14 @@ export default class SyncUpNotesPlugin extends Plugin {
 			return true;
 		}
 		if (result.yielded) {
-			this.setStatus("SyncUp");
-			return true;
+			if (!this.queued && !this.retryPending) {
+				this.retryPending = true;
+				this.onVaultChange();
+			}
+			this.setStatus("SyncUp · pending");
+			return false;
 		}
+		this.retryPending = false;
 		this.setStatus("SyncUp · up to date");
 		return true;
 	}
@@ -195,20 +226,54 @@ export default class SyncUpNotesPlugin extends Plugin {
 		return this.app.vault.getFiles().map((file) => ({ path: file.path, size: file.stat.size, mtime: file.stat.mtime }));
 	}
 
-	private vaultIO(dav: WebDav): SyncIO {
+	private vaultIO(dav: WebDav, local: LocalFile[]): SyncIO {
+		const planned = new Map(local.map(file => [file.path, file]));
+		const assertCurrent = async (path: string) => {
+			const expected = planned.get(path);
+			const current = this.app.vault.getAbstractFileByPath(path);
+			if (this.changed.has(path)) throw new SyncYield();
+			if (!current && !expected) return;
+			if (!(current instanceof TFile) || !expected || current.stat.size !== expected.size || current.stat.mtime !== expected.mtime) throw new SyncYield();
+
+			// A mobile editor can be ahead of the vault even before the listing starts.
+			const views = this.app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view)
+				.filter((view): view is MarkdownView => view instanceof MarkdownView && view.file?.path === path);
+			if (views.length) {
+				const disk = (await this.app.vault.read(current)).replace(/\r\n/g, "\n");
+				if (this.changed.has(path) || views.some(view => view.getViewData().replace(/\r\n/g, "\n") !== disk)) throw new SyncYield();
+			}
+		};
 		const root = this.streamRoot();
 		return {
+			assertCurrent,
 			read: (path) => this.readFile(path),
-			write: (path, body) => this.writeFile(path, body),
-			removeLocal: (path) => this.removeFile(path),
-			put: (path, body, match) => dav.put(path, body, match),
+			write: async (path, body) => {
+				await assertCurrent(path);
+				return this.writeFile(path, body);
+			},
+			removeLocal: async (path) => {
+				await assertCurrent(path);
+				return this.removeFile(path);
+			},
+			put: async (path, body, match) => {
+				const file = planned.get(path);
+				if (!file || !/\.md$/i.test(path) || !globalThis.crypto?.subtle) return dav.put(path, body, match);
+				const hash = await crypto.subtle.digest("SHA-256", copyBuffer(body));
+				const etag = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+				const pending = this.settings.pendingNotes ??= {};
+				pending[path] = { size: body.length, mtime: file.mtime, etag };
+				await this.saveData(this.settings);
+				const result = await dav.put(path, body, match);
+				delete pending[path];
+				return result;
+			},
 			get: (path) => dav.get(path),
 			removeRemote: (path) => dav.remove(path),
 			move: (from, to) => dav.move(from, to),
 			stat: async (path) => this.statFile(path),
 			streamPut: root ? (path, match) => this.streamPut(dav, root, path, match) : undefined,
-			streamGet: root ? (path, file) => this.streamGet(dav, root, path, file) : undefined,
-			pull: root ? undefined : (path, file) => this.pullFile(dav, path, file),
+			streamGet: root ? (path, file) => this.streamGet(dav, root, path, file, () => assertCurrent(path)) : undefined,
+			pull: root ? undefined : (path, file) => this.pullFile(dav, path, file, () => assertCurrent(path)),
 		};
 	}
 
@@ -228,8 +293,8 @@ export default class SyncUpNotesPlugin extends Plugin {
 		return { etag };
 	}
 
-	private async streamGet(dav: WebDav, root: { modules: NodeModules; base: string }, vaultPath: string, file: { etag: string; size: number }): Promise<{ size: number; mtime: number; etag: string }> {
-		this.applying = true;
+	private async streamGet(dav: WebDav, root: { modules: NodeModules; base: string }, vaultPath: string, file: { etag: string; size: number }, guard: () => Promise<void>): Promise<{ size: number; mtime: number; etag: string }> {
+		this.applyingPath = vaultPath;
 		const partial = partialFile(root.modules, root.base, vaultPath);
 		try {
 			const offset = preparePartial(root.modules, partial, file.etag, file.size);
@@ -240,6 +305,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 				dav.fileURL(vaultPath),
 				{ Authorization: dav.authHeader() },
 				offset,
+				guard,
 			);
 			forgetPartialMeta(root.modules, partial);
 			for (let attempt = 0; attempt < 50; attempt++) {
@@ -249,11 +315,11 @@ export default class SyncUpNotesPlugin extends Plugin {
 			}
 			throw new Error(`missing ${vaultPath}`);
 		} finally {
-			this.applying = false;
+			this.applyingPath = undefined;
 		}
 	}
 
-	private async pullFile(dav: WebDav, vaultPath: string, file: { etag: string; size: number }): Promise<{ size: number; mtime: number; etag: string }> {
+	private async pullFile(dav: WebDav, vaultPath: string, file: { etag: string; size: number }, guard: () => Promise<void>): Promise<{ size: number; mtime: number; etag: string }> {
 		const adapter = this.app.vault.adapter;
 		if (typeof adapter.appendBinary !== "function") throw new Error("update Obsidian to resume a large download");
 		const partial = partialPath(vaultPath);
@@ -277,14 +343,16 @@ export default class SyncUpNotesPlugin extends Plugin {
 			},
 		});
 		if (!done) throw new SyncYield();
-		this.applying = true;
+		this.applyingPath = vaultPath;
 		try {
 			await this.ensureParents(vaultPath);
-			if (await adapter.exists(vaultPath)) await adapter.remove(vaultPath);
+			const exists = await adapter.exists(vaultPath);
+			await guard();
+			if (exists) await adapter.remove(vaultPath);
 			await adapter.rename(partial, vaultPath);
 			if (await adapter.exists(metaPath)) await adapter.remove(metaPath);
 		} finally {
-			this.applying = false;
+			this.applyingPath = undefined;
 		}
 		for (let attempt = 0; attempt < 50; attempt++) {
 			const found = this.app.vault.getAbstractFileByPath(vaultPath);
@@ -314,7 +382,7 @@ export default class SyncUpNotesPlugin extends Plugin {
 
 	private async writeFile(path: string, body: Uint8Array): Promise<{ size: number; mtime: number }> {
 		const data = copyBuffer(body);
-		this.applying = true;
+		this.applyingPath = path;
 		try {
 			const existing = this.app.vault.getAbstractFileByPath(path);
 			if (existing instanceof TFile) await this.app.vault.modifyBinary(existing, data);
@@ -322,41 +390,20 @@ export default class SyncUpNotesPlugin extends Plugin {
 				await this.ensureParents(path);
 				await this.app.vault.createBinary(path, data);
 			}
-			this.showIncoming(path, body);
 		} finally {
-			this.applying = false;
+			this.applyingPath = undefined;
 		}
 		return this.statFile(path);
-	}
-
-	private showIncoming(path: string, body: Uint8Array) {
-		let text: string;
-		try {
-			text = new TextDecoder("utf-8", { fatal: true }).decode(body);
-		} catch {
-			return;
-		}
-		const encode = new TextEncoder();
-		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-			const view = leaf.view;
-			if (!(view instanceof MarkdownView) || view.file?.path !== path) continue;
-			if (!incomingReplacesEditor(encode.encode(view.getViewData()), body)) continue;
-			try {
-				view.setViewData(text, false);
-			} catch {
-				// The note is already on disk. A view that rejects the update can save on its own.
-			}
-		}
 	}
 
 	private async removeFile(path: string): Promise<void> {
 		const existing = this.app.vault.getAbstractFileByPath(path);
 		if (!(existing instanceof TFile)) return;
-		this.applying = true;
+		this.applyingPath = path;
 		try {
 			await this.app.vault.trash(existing, true);
 		} finally {
-			this.applying = false;
+			this.applyingPath = undefined;
 		}
 	}
 
@@ -492,12 +539,12 @@ export default class SyncUpNotesPlugin extends Plugin {
 
 	private async writeLocalView(text: string) {
 		const adapter = this.app.vault.adapter;
-		this.applying = true;
+		this.applyingPath = VIEW_PATH;
 		try {
 			if (!(await adapter.exists(".syncup"))) await adapter.mkdir(".syncup");
 			await adapter.write(VIEW_PATH, text);
 		} finally {
-			this.applying = false;
+			this.applyingPath = undefined;
 		}
 	}
 
@@ -510,7 +557,10 @@ export default class SyncUpNotesPlugin extends Plugin {
 	}
 
 	private onVaultChange(path?: string, oldPath?: string) {
-		if (this.applying || !this.settings.syncOnSave) return;
+		if (path && this.running) this.changed.add(path);
+		if (path && path === this.applyingPath) return;
+		if (path && this.running) this.savedDuringSync.add(path);
+		if (!this.settings.syncOnSave) return;
 		if ((path && ignored(path)) || (oldPath && ignored(oldPath))) return;
 		if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
 		this.saveTimer = window.setTimeout(() => {
