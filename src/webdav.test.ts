@@ -141,3 +141,14 @@ test("a missing revision acknowledgement is not success", async () => {
 	}, { server: "https://syncup.ru/webdav", folder: "", username: "test", password: "test" });
 	await assert.rejects(dav.put("note.md", new Uint8Array(), undefined, { id: "A", client: "phone", base: "" }), /unconfirmed/);
 });
+
+test("ancestry is valid only for the listed tip and the exact outstanding upload", async () => {
+	const dav = new WebDav(async req => {
+		assert.equal(req.method, "HEAD");
+		assert.equal(req.headers["X-Syncup-Ancestor-Hash"], "hash");
+		return { status: 200, headers: { "X-Syncup-Ancestor": "C", "X-Syncup-Revision": "D" }, body: new Uint8Array() };
+	}, { server: "https://syncup.ru/webdav", folder: "", username: "test", password: "test" });
+	assert.equal(await dav.hasAncestor("n.md", "D", "C", "hash"), true);
+	assert.equal(await dav.hasAncestor("n.md", "E", "C", "hash"), false);
+	assert.equal(await dav.hasAncestor("n.md", "D", "B", "hash"), false);
+});

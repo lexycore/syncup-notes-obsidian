@@ -118,6 +118,15 @@ export class WebDav {
 		return { body: response.body, ...(revision && { revision }), etag: cleanEtag(header(response.headers, "etag")) };
 	}
 
+	async hasAncestor(path: string, tip: string, ancestor: string, sha: string): Promise<boolean> {
+		const response = await this.request("HEAD", fileUrl(this.config, path), {
+			"X-Syncup-Ancestor": ancestor,
+			"X-Syncup-Ancestor-Hash": sha,
+			"Cache-Control": "no-cache",
+		});
+		return header(response.headers, "x-syncup-revision") === tip && header(response.headers, "x-syncup-ancestor") === ancestor;
+	}
+
 	async getRange(path: string, start: number, end: number): Promise<Uint8Array> {
 		const response = await this.request("GET", fileUrl(this.config, path), { Range: `bytes=${start}-${end}` });
 		const expected = end - start + 1;
